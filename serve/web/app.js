@@ -174,10 +174,17 @@ function drawExpertMap(map) {
   const per = Math.max(1, Math.round(map.total / map.tier.length));
   // the stone: each cell's tier at a low opacity, lifted by its recent lookups against the typical cell's
   const med = [...map.recent].sort((a, b) => a - b)[map.recent.length >> 1] || 1;
-  paintMap(map.tier.map(t => TIERS[t] || "t2"), map.recent.map(v => (.14 + .26 * (1 - Math.exp(-(v || 0) / med / 6))).toFixed(2)));
+  // XMAP reports physical homes. In strict M5 GPU mode all RAM homes
+  // are read over PCIe. Hybrid RAM homes can still include CPU work.
+  const zc = (M.engine?.m5_routes ?? M.requests?.[0]?.m5_routes?.mode) === "gpu";
+  const mapped = i => zc && map.tier[i] === 2;
+  paintMap(map.tier.map((t, i) => mapped(i) ? TIERS[1] : TIERS[t] || "t2"),
+           map.recent.map((v, i) => mapped(i) ? "1" : (.14 + .26 * (1 - Math.exp(-(v || 0) / med / 6))).toFixed(2)));
   XA.sweep = null;
   actFeed(map.routed);
-  $("#exp-map").title = BTI18N.t('experts.mapTitle', { cells: fmt(map.tier.length), total: fmt(map.total), per: fmt(per) });
+  $("#exp-map").title = zc
+    ? `M5-ZC · ${BTI18N.t("experts.shownLine", { per: fmt(per) })} · 🟣 PCIe (RAM → GPU)`
+    : BTI18N.t('experts.mapTitle', { cells: fmt(map.tier.length), total: fmt(map.total), per: fmt(per) });
 }
 
 /* ---- the experts at work: a canvas over the cells draws the routing in every mode, over the tier colours. Each cell's lookups a second
