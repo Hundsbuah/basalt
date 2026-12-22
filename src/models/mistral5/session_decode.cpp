@@ -126,7 +126,16 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
-        if (!want) continue;
+        if (!want) {
+            // Only a multi-chunk decode with no intermediate draw lacks a
+            // stream fence before the router log is reused.
+            if (!last && m_.experts()->route_counts().mode) {
+                if (core::window_sync::host_sync(stream_) != cudaSuccess)
+                    return {model::Status::Error, "mistral5: intermediate decode window failed"};
+                m_.experts()->count_decode_routes();
+            }
+            continue;
+        }
         bool compact = false;
         const int32_t* p = draw(r, t0, head, stream_, err, &compact);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
@@ -135,6 +144,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the pick failed"};
         }
+        if (!last) m_.experts()->count_decode_routes();
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -155,6 +165,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
         return {model::Status::Error, "mistral5: the window failed"};
     }
+    if (!m_.tp2()) m_.experts()->count_decode_routes();
     stale_ = false;
     return {};
 }
@@ -203,7 +214,10 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 std::string Session::info_words() const {
     if (m_.tp2()) return m_.tp_experts()->info_words(m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
     core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    std::string info = core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    if (m_.experts() && m_.experts()->route_counts().mode)
+        info += std::string(" m5_routes=") + m_.experts()->route_counts().mode;
+    return info;
 }
 
 Session::ExpertCounts Session::expert_counts() const {
@@ -212,7 +226,12 @@ Session::ExpertCounts Session::expert_counts() const {
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    if (t && m_.experts()->off_card()) {
+        const auto& c = m_.experts()->route_counts();
+        // The wire format excludes PCIe from lookups. Its denominator is lookups + offloaded.
+        if (c.mode) return {c.vram, c.vram + c.cpu, c.mapped, c.files};
+        return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    }
     return {lookups_, lookups_, 0, 0};
 }
 

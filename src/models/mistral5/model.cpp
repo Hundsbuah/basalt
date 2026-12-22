@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/zc_policy.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -384,6 +385,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer && !tensor)
         return fail("a second card runs in --gpu-mode peer or --gpu-mode tensor");
+    if (zc::mode() == zc::Mode::invalid)
+        return fail("BASALT_M5_RAM_EXPERTS expects cpu, hybrid or gpu");
+    if (zc::mode() != zc::Mode::cpu) {
+        if (req.gpus.cards.size() > 1 || req.gpus.mode != program::GpuMode::One || req.sessions > 1)
+            return fail("mapped expert decode requires one GPU and max-running 1");
+        int can_map = 0;
+        if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, device_) != cudaSuccess || !can_map)
+            return fail("device cannot map host RAM for expert decode");
+    }
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -544,6 +554,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     core::ExpertTierSpec s;
     s.area = "basalt mistral5";
     s.name = "mistral5";
+    s.map_decode_ram = zc::mode() != zc::Mode::cpu;
     s.lead_quantizer = true;   // the decode experts' activations: bk::native_quantize_q8_1 (session_forward.cpp)
     s.n_layers = layers;
     s.n_expert = g.n_expert;

@@ -997,4 +997,27 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     check("gdp_gate_norm");
 }
 
+// One startup read through each non-null entry of the real decode table.
+// The host compares only the entries that are backed by mapped RAM.
+namespace {
+__global__ void zc_sample_kernel(const unsigned long long* table, unsigned char* sample, int entries) {
+    const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= entries) return;
+    const auto* ptr = reinterpret_cast<const unsigned char*>(table[i]);
+    for (int j = 0; j < 16; ++j) sample[16 * i + j] = ptr ? ptr[j] : 0;
+}
+}  // namespace
+
+cudaError_t zc_sample_table(const unsigned long long* table, unsigned char* host, int entries) {
+    const size_t bytes = (size_t)entries * 16;
+    unsigned char* device = nullptr;
+    cudaError_t rc = cudaMalloc(&device, bytes);
+    if (rc != cudaSuccess) return rc;
+    zc_sample_kernel<<<(entries + 127) / 128, 128>>>(table, device, entries);
+    rc = cudaGetLastError();
+    if (rc == cudaSuccess) rc = cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost);
+    const cudaError_t released = cudaFree(device);
+    return rc == cudaSuccess ? released : rc;
+}
+
 }  // namespace basalt::models::mistral5

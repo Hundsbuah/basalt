@@ -10,6 +10,17 @@ from serve.service_core import done_line, prompt_tokens_seen, request_timings
 _COUNTER_GROUPS = (("drafts_offered", "drafts_accepted"), ("hits", "lookups"), ("offloaded",), ("file_reads",))
 
 
+def _m5_routes(engine, last):
+    """Preserve exact counts for the dashboard. PCIe is outside lookups in DONE."""
+    mode = (getattr(engine, "info", None) or {}).get("m5_routes")
+    if mode not in ("cpu", "gpu", "hybrid"):
+        return {}
+    hits, local, mapped = (last.get(k) for k in ("hits", "lookups", "offloaded"))
+    if not all(isinstance(n, int) and n >= 0 for n in (hits, local, mapped)) or hits > local or not local + mapped:
+        return {}
+    return {"m5_routes": {"mode": mode, "vram": hits, "pcie": mapped, "cpu": local - hits}}
+
+
 class ServiceFinish:
     """Service's request accounting: what a request writes to the status, the totals, the history and the log."""
 
@@ -143,6 +154,7 @@ class ServiceFinish:
             "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
             if n and last.get("generated") and last.get("decode_ms") else None,
             "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
+            **_m5_routes(self.engine, last),
             "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
             "ttft_s": round(ttft, 2) if ttft is not None else None,
             "draft_len": round(dl, 2) if dl is not None else None})

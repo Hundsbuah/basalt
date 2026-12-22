@@ -1,5 +1,6 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/zc_policy.hpp"
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -24,6 +25,8 @@
 namespace basalt::models::mistral5 {
 namespace cpu = kernels::cpu;
 
+cudaError_t zc_sample_table(const unsigned long long* table, unsigned char* host, int entries);
+
 namespace {
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
@@ -36,6 +39,11 @@ struct TierExperts::Impl {
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
+    const zc::Mode mode = zc::mode();
+    // Distinguish CUDA access to host weights from physical VRAM residency.
+    std::vector<uint8_t> mapped;
+    int mapped_count = 0;
+    TierExperts::RouteCounts counts;
     ResidencyState residency;            // on-card count, all_on_card flag, and [layer * n_expert + e] mask
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
@@ -142,6 +150,7 @@ struct TierExperts::Impl {
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || residency.on_card[base + e] || on_peer[base + e]) continue;
+            if (mode == zc::Mode::hybrid && mapped[base + e]) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -220,6 +229,11 @@ struct TierExperts::Impl {
         const bool incremental = window && tables && same_backing();
         if (incremental && res == seen_res) return true;
         bool changed = !tables;
+        if (mode != zc::Mode::cpu && tier->tier_failed()) {
+            err = "mistral5: failed tier cannot serve mapped expert reads";
+            return false;
+        }
+        if (!incremental) mapped_count = 0;
         size_t next_on_card = residency.begin_refresh(incremental);
         tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
@@ -235,10 +249,27 @@ struct TierExperts::Impl {
                     residency.fail();
                     return false;
                 }
+                if (mode != zc::Mode::cpu) {
+                    // Keep the original CUDA weight layout and native_expert_grouped kernels.
+                    // A nonzero address makes the GPU planner include this routed expert.
+                    const uint8_t* alias = !s.dev && s.pinned && zc::candidate(mode, l, e)
+                                               ? tier->decode_alias(l, e) : nullptr;
+                    if (alias) t = reinterpret_cast<unsigned long long>(alias);
+                    if (mode == zc::Mode::gpu && !t) {
+                        err = "mistral5: strict GPU decode needs fully CUDA-mapped RAM or VRAM; layer " +
+                              std::to_string(l) + " expert " + std::to_string(e) +
+                              " unavailable. Check RAM, file spill and driver pin limits. No CPU fallback.";
+                        residency.fail();
+                        return false;
+                    }
+                    if (incremental) mapped_count -= mapped[base + e];
+                    mapped[base + e] = alias ? 1 : 0;
+                    mapped_count += mapped[base + e];
+                }
                 changed = changed || h_tab[base + e] != t;
                 if (pd) pd->set(l, e, s.dev ? nullptr : s.peer);
                 h_tab[base + e] = t;
-                const uint8_t on = t != 0 ? 1 : 0;
+                const uint8_t on = s.dev ? 1 : 0;  // physical VRAM only
                 residency.update_entry(base + e, on, incremental, next_on_card);
                 on_peer[base + e] = !s.dev && s.peer;
                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
@@ -357,6 +388,13 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.uniq.assign((size_t) p.pairs, 0);
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.residency.reset(tab_n);
+    if (p.mode != zc::Mode::cpu) {
+        if (!tier.peers().empty()) {
+            err = "mistral5: mapped expert decode does not support peers";
+            return nullptr;
+        }
+        p.mapped.assign(tab_n, 0);
+    }
     p.on_peer.assign(tab_n, 0);
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     kernels::native_expert_gateless(p.layout, g.clamp);
@@ -406,12 +444,71 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.off = true;
-    if (p.off) {
+    if (m.slots() == 1 && tier.peers().empty()) {
+        p.counts.mode = p.mode == zc::Mode::gpu ? "gpu" : p.mode == zc::Mode::hybrid ? "hybrid" : "cpu";
+        basalt::log::info("basalt mistral5", "M5-ZC stats=routes-v1 mode=%s", p.counts.mode);
+    }
+    if (p.mode != zc::Mode::cpu) {
+        const int gpu = (int)p.residency.on_card_count;
+        const int cpu_count = (int)tab_n - gpu - p.mapped_count;
+        if (p.mode == zc::Mode::gpu && cpu_count != 0) {
+            err = "mistral5: inconsistent GPU expert table";
+            return nullptr;
+        }
+        if (p.mapped_count > 0) {
+            std::vector<unsigned char> samples(tab_n * 16);
+            const cudaError_t rc = zc_sample_table(p.d_tab, samples.data(), (int)tab_n);
+            if (rc != cudaSuccess) {
+                err = std::string("mistral5: mapped expert GPU read failed: ") + cudaGetErrorString(rc);
+                return nullptr;
+            }
+            for (size_t i = 0; i < tab_n; ++i) {
+                if (!p.mapped[i]) continue;
+                if (!p.blob[i] || std::memcmp(&samples[16 * i], p.blob[i], 16)) {
+                    err = "mistral5: mapped expert GPU read mismatch at table index " + std::to_string(i);
+                    return nullptr;
+                }
+            }
+            basalt::log::info("basalt mistral5", "M5-ZC probe=ok mapped=%d bytes_per_slot=16", p.mapped_count);
+        }
+        basalt::log::info("basalt mistral5", "M5-ZC mode=%s VRAM=%d mapped=%d cpu_slots=%d total=%d (initial decode table)",
+                          p.mode == zc::Mode::gpu ? "gpu" : "hybrid", gpu, p.mapped_count, cpu_count, (int)tab_n);
+    } else {
+        basalt::log::info("basalt mistral5", "M5-ZC mode=cpu (stock dispatch)");
+    }
+    // Keep off=true for logging, promotions, table refresh and prompt staging.
+    // In strict mode the CPU doorbell has no producer and no worker.
+    if (p.mode != zc::Mode::gpu) {
         p.server = std::thread([&p] { p.serve(); });
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
                           tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
     }
     return out;
+}
+
+const TierExperts::RouteCounts& TierExperts::route_counts() const { return impl_->counts; }
+
+void TierExperts::count_decode_routes() {
+    Impl& p = *impl_;
+    if (!p.counts.mode || p.log_rows <= 0) return;
+    // end_window copied the router output. Read it before the next begin_window
+    // can refresh the address table. The tier's later, deduplicated lookups may
+    // already see different homes after promotion. They are for cache policy.
+    const int n = p.log_rows * p.k;
+    for (int l = 0; l < p.learn_layers; ++l) {
+        const auto* ids = p.h_log + (size_t)l * p.log_stride(p.log_rows);
+        for (int i = 0; i < n; ++i) {
+            const int e = ids[i];
+            if (e < 0 || e >= p.n_expert) continue;
+            const size_t idx = (size_t)l * p.n_expert + e;
+            if (p.residency.on_card[idx]) ++p.counts.vram;
+            else if (!p.mapped.empty() && p.mapped[idx]) ++p.counts.mapped;
+            else {
+                ++p.counts.cpu;
+                if (idx < p.seen_ram.size() && p.seen_ram[idx] < 0) ++p.counts.files;
+            }
+        }
+    }
 }
 
 bool TierExperts::off_card() const { return impl_->off; }
@@ -424,7 +521,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
-    p.wake();
+    if (p.mode != zc::Mode::gpu) p.wake();
     // The drafter uses the final layer. Only earlier layers promote experts, within their own
     // slots. With its table still current, leave those copies in flight until the next window.
     if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() && p.same_backing() &&
@@ -452,6 +549,7 @@ void TierExperts::peer_send(int l, int rows, const float* x, const int32_t* ids,
 
 void TierExperts::ring(int l, int rows, const float* x, cudaStream_t stream) {
     Impl& p = *impl_;
+    if (p.mode == zc::Mode::gpu) return;
     moe_ring(choices(l, rows), rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,
              p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr);
 }
@@ -472,8 +570,10 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
 void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
                         size_t warm_bytes) {
     Impl& p = *impl_;
-    moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
-              p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
+    if (p.mode != zc::Mode::gpu)
+        moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
+                  p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
+    // Even without a merge, promotions must wait until the GPU has read the layer.
     if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node

@@ -33,6 +33,15 @@ public:
     /// `rows`: mapped host rows [m.window_rows() * n_used][n_latent] the host's pairs land in.
     static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, std::string& err);
 
+    // Monotonic counts for single-device, single-slot target decode. Each valid
+    // (layer, row, top-k position) is one route, including repeated expert IDs.
+    struct RouteCounts {
+        int64_t vram = 0, mapped = 0, cpu = 0, files = 0;
+        const char* mode = nullptr;
+    };
+    const RouteCounts& route_counts() const;
+    void count_decode_routes();  // after the window stream has completed
+
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;
     /// Every expert of every layer in the current tables resides on the main card.

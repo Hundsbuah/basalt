@@ -452,7 +452,28 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        ram_pins_ = core::pin_ram_spans(ram_allocations_, s_.map_decode_ram);
+        if (s_.map_decode_ram) {
+            decode_bases_.assign(ram_allocations_.size(), nullptr);
+            for (size_t i = 0; i < ram_allocations_.size(); ++i) {
+                const auto& a = ram_allocations_[i];
+                const auto& pin = ram_pins_[i];
+                // Do not widen the registration budget or treat a file mapping as CUDA memory.
+                if (!a.data() || !a.bytes() || pin.sliced || pin.registered_bytes < a.bytes()) continue;
+                if (pin.allocation_backed) {
+                    // RamAllocation already mapped this host VMM address on the card.
+                    decode_bases_[i] = a.data();
+                } else {
+                    void* address = nullptr;
+                    const cudaError_t rc = cudaHostGetDevicePointer(&address, a.data(), 0);
+                    if (rc != cudaSuccess) {
+                        err = s_.name + ": expert CUDA alias, layer " + std::to_string(i) + ": " + cudaGetErrorString(rc);
+                        return false;
+                    }
+                    decode_bases_[i] = static_cast<const uint8_t*>(address);
+                }
+            }
+        }
         if (host_pinned)
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;
@@ -483,6 +504,22 @@ bool ExpertTier::land_ram(std::string& err) {
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
     return true;
+}
+
+const uint8_t* ExpertTier::decode_alias(int layer, int e) const {
+    const size_t l = (size_t) layer;
+    if (l >= decode_bases_.size() || !decode_bases_[l] || (unsigned)e >= (unsigned)n_expert_ ||
+        !pinned(layer, e) || s_.layers[l].has_per_expert()) return nullptr;
+    const auto& a = ram_allocations_[l];
+    const uint64_t bytes = s_.layers[l].blob_bytes;
+    const auto idx = l * (size_t)n_expert_ + (size_t)e;
+    const uint64_t slot = (uint64_t)ram_idx_[idx];
+    const bool compact = !ram_compact_.empty() && ram_compact_[l];
+    if (bytes < 16 || bytes > a.bytes() || (!compact && slot >= a.bytes() / bytes)) return nullptr;
+    const uint64_t offset = compact ? ram_compact_off_[idx] : slot * bytes;
+    if (offset > a.bytes() - bytes || (reinterpret_cast<uintptr_t>(decode_bases_[l] + offset) & 15u))
+        return nullptr;
+    return decode_bases_[l] + offset;
 }
 
 int ExpertTier::ranked(int layer, int r) const {

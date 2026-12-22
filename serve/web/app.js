@@ -311,11 +311,28 @@ function legend(tiers, ram, value, unit, extra) {
   html($("#exp-leg"), [...rest.map(t => swatch(t, ram, `${esc(t[0])} <b>${t[2] == null || t[4] ? "-" : esc(value(t[2]) + (unit ? ` ${unit}` : ""))}</b>`)),
     ...(extra ? [`<span>${esc(extra)}</span>`] : [])].join(""));   // the entries are spaced by the legend's gap, no separator
 }
+// Routes are target decode work, not bytes transferred or processor utilization.
+// Keep the original honeycomb as a map of physical homes, even in Zero-Copy mode.
+function drawM5Routes(m) {
+  const total = m.vram + m.pcie + m.cpu;
+  const gpu = (m.vram + m.pcie) / total;
+  const parts = [["VRAM", T_VRAM, m.vram / total, "t0"], ["PCIe", T_PEER, m.pcie / total, "t1"],
+                 ["CPU", T_CPU, m.cpu / total, "t2"]];
+  const tip = `M5-ZC ${m.mode} · GPU = VRAM + PCIe · VRAM ${fmt(m.vram)} · PCIe ${fmt(m.pcie)} · CPU ${fmt(m.cpu)}`;
+  legend([["GPU", T_VRAM, gpu, "t0"], ...parts], !!M.experts_map, v => `${(v * 100).toFixed(1)}%`, "", "");
+  $("#exp-leg").title = tip;
+  $(".exp").classList.remove("spill");
+  html($("#exp-key"), `<span>M5-ZC · ${esc(m.mode)}</span><span>${fmt(total)} · ${esc(BTI18N.t("slots.lookups"))}</span>`);
+  if (M.experts_map) return drawExpertMap(M.experts_map);
+  actFeed(null);
+  drawSplit(parts, tip);
+}
 function drawExperts(eng, r, peers) {
   // a dense model has no experts: the column says where its weights live, and flags any that are off the GPU
   const wmap = M.experts_map && M.experts_map.kind === "weights" ? M.experts_map : null, dense = wmap || num(eng.host_weight_bytes);
   html($("#exp-h"), `${esc(dense ? BTI18N.t('experts.weights') : BTI18N.t('experts.experts'))}${!dense && r ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : ""}`);
   if (dense) { actFeed(null); return drawWeights(eng, wmap); }
+  if (r?.m5_routes) return drawM5Routes(r.m5_routes);
   // the tier split of the last request's routed lookups; the peer tier shows only when the engine reports it, the SSD tier and
   // the warning only while experts are read from the SSD. Every expert in VRAM: no lookup ledger exists, and the split is all VRAM
   const resident = !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
@@ -617,7 +634,7 @@ function draw() {
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
-  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool);
+  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool, eng.m5_routes);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
 }
 
